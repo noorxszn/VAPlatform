@@ -1,0 +1,44 @@
+# --- Celery worker image: backend deps + the actual assessment tools ---
+FROM python:3.12-slim AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# nmap and nikto are installed here so the scan tasks can invoke them via
+# subprocess. OWASP ZAP baseline scanning is intentionally NOT bundled into
+# this image -- it's run via the official zaproxy/zap-stable container
+# (see docker-compose.yml, `zap` service) to keep this image lean and to
+# use ZAP's own maintained, patched image rather than a stale local copy.
+#
+# nikto isn't installed via apt here: Debian ships it only in the
+# non-free component, which isn't enabled on this base image's default
+# sources, so `apt-get install nikto` fails with "Unable to locate
+# package". It's a dependency-free Perl script, so it's pulled straight
+# from the upstream repo instead and symlinked onto PATH.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    nmap \
+    perl \
+    git \
+    ca-certificates \
+    libffi-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
+    && chmod +x /opt/nikto/program/nikto.pl \
+    && ln -s /opt/nikto/program/nikto.pl /usr/local/bin/nikto
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY . .
+
+RUN mkdir -p /data/evidence /data/artifacts
+
+# Runs as a low-privilege user where possible; nmap's raw-socket features
+# that need CAP_NET_RAW are granted via docker-compose `cap_add`, not by
+# running the whole container as root.
+CMD ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]

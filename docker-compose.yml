@@ -1,0 +1,132 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vaplatform
+      POSTGRES_PASSWORD: vaplatform
+      POSTGRES_DB: vaplatform
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5442:5432"   # host 5442 -> container 5432 (5432 is used by the other project's postgres)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaplatform"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6389:6379"   # host 6389 -> container 6379 (6379 is used by the other project's redis)
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"   # host 8001 -> container 8000 (8000 is used by the other project's backend)
+    volumes:
+      - ./backend:/app
+      - evidence_data:/data/evidence
+      - artifact_data:/data/artifacts
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - evidence_data:/data/evidence
+      - artifact_data:/data/artifacts
+    # CAP_NET_RAW/CAP_NET_ADMIN are required for nmap's SYN scans and OS
+    # fingerprinting. Nothing beyond that is granted -- the container is
+    # not run with --privileged.
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    # Only ever attach this worker to the isolated lab network in real
+    # deployments -- see README "Network Isolation" section.
+    networks:
+      - default
+      - lab_network
+
+  # Optional: run `docker compose --profile zap up` to include ZAP baseline
+  # scanning support. Kept as an opt-in profile since it's a heavy image
+  # and many engagements only need Nmap/Nikto.
+  #
+  # BUG FIX: this previously just ran `sleep infinity` with a comment
+  # saying it'd be "invoked on-demand via docker compose exec by the
+  # worker task" -- but no code anywhere ever did that `exec`, so nothing
+  # was ever listening and every ZAP_BASELINE scan job failed. The worker
+  # now drives ZAP over its REST API instead (services/zap_client.py), so
+  # this needs to actually run the ZAP daemon with its API exposed.
+  zap:
+    image: zaproxy/zap-stable:latest
+    profiles: ["zap"]
+    restart: unless-stopped
+    command: >-
+      zap.sh -daemon -host 0.0.0.0 -port 8080
+      -config api.disablekey=true
+      -config api.addrs.addr.name=.*
+      -config api.addrs.addr.regex=true
+    ports:
+      - "8081:8080"   # host 8081 -> container 8080 (8080 is used by the other project's zap)
+    networks:
+      - default
+      - lab_network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      VITE_API_BASE_URL: http://localhost:8001/api/v1   # matches backend's remapped host port
+    ports:
+      - "5183:5173"   # host 5183 -> container 5173 (5173 is used by the other project's frontend)
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    command: npm run dev -- --host 0.0.0.0
+
+volumes:
+  postgres_data:
+  evidence_data:
+  artifact_data:
+
+networks:
+  default:
+  # Isolated network intended for lab targets (DVWA, Metasploitable2, etc).
+  # Only the `worker` service should ever be attached to both `default`
+  # and `lab_network` -- the backend/frontend/db should never route into
+  # the lab network directly.
+  lab_network:
+    driver: bridge
+    internal: false  # set to true once lab targets are containerized here too
