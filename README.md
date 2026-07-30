@@ -126,7 +126,7 @@ docker compose exec backend python -m app.utils.seed
 # admin@vaplatform.local / ChangeMe123!  — change this immediately
 ```
 
-Then open http://localhost:5173 and log in. API docs are at
+Then open http://localhost:5183 and log in. API docs are at
 http://localhost:8000/api/docs.
 
 To include OWASP ZAP baseline scanning support:
